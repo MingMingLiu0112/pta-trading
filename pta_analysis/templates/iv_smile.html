@@ -3793,6 +3793,7 @@ document.getElementById('dailyMetricModal').addEventListener('click', function (
 
 </script>
 <!-- 变更记录（仅内部留存，不显示在页面）：
+     ▸ v2.11.132: 斜率变化研判·归因口径由「启发式」升级为「精确式」—— src/generate_daily_report.py 的 _side_attr 用「全档内在价值加权 Δslope = Σ_K w_K·ΔOI_K」替代 v2.11.130 的「±1 × 10 档截断窗」启发式(旧法双重失真: ①只取下方 5 档 Call + 上方 5 档 Put, 邻 MP 的 6800/6900/6700 Put 被排除 ②权重恒 ±1)。精确权重: Put K≤f→0 / f<K<l→−F·(K−f)/span / K≥l→−F; Call 镜像为正(F=推断的 pain 系数, 实测 5.0)。净变动取端点精确值 (Δpain(l)−Δpain(f))/span, 与 slope_change 展示的 Δslope 严格一致 → 符号不再与趋势相反。同时把「主因 movers」文案改为含 zone/ΔOI/加权贡献, 净句改为「净 Σw·ΔOI …」。
      ▸ v2.11.131: ① 前次基准跨端一致修复: _get_expected_baseline_date() 末尾增加「上一交易日有夜盘 → 不回退」闸门(_has_pta_night_session), 修掉周日在非交易分支下被多回退一天 (/alert_data 与 /curve 显示 10/08 而 /status 显示 10/09)。② 「曲率 Curvature」指标卡新增日频走势弹窗(与卡片同源 svi_params.curvature, 同口径同单位)。③ 曲率日频弹窗纵轴固定上限 100(yMax): 到期日 T→0 使 curvature=d²w/dk²/(2·√(atm_var·T)) 被 1/T 放大百倍(6/11=4789 / 8/12=835 / 9/11=3691), 线性轴下正常区间(中位 9.2)被压扁; 固定上限后引导线「10 适中」(灰) / 「30 陡峭」(红粉 #ff6b9d) 回归可读位置, 超限尖峰截顶。不改动任何既有算法输出与口径。
      ▸ v2.11.130: 痛点结构研判·斜率归因升级 —— (A) 后端 OI 归因由「同侧半窗」改为「跨界双边」(_side_attr: 下方斜率 ∝ 上方Put−下方Call; 上方斜率 ∝ 下方Call−上方Put, top movers 跨界取样, 附 net_contrib) (B) 前端「斜率变化研判」块由折叠明细提升到先屏可见(与 headline 平级)，抽为 _slopeImpactHtml 复用。不改动 compute_pain_slope 等既有算法输出。
      ▸ v2.11.127d: 「斜率较前日」增补『变化理由 + 价格含义』(slope_change.impact, 纯新增) —— ① 结构句(比值Δ/形态切换) ② 上/下方斜率增减归因(now-MP 锚定 ±5 窗两日同档 pain 对比 + 窗内 OI 净变动 top3, 与 compute_pain_slope 同源) ③ 价格含义(下行/上行自强化对比, 结构术语非方向预测)。不改动任何既有算法输出。
@@ -3802,6 +3803,6 @@ document.getElementById('dailyMetricModal').addEventListener('click', function (
      ▸ 前端版本脚注只保留版本号, changelog 移入本注释。
      ▸ v2.11.125: ① 前次基准侧读层 T 标定(前次基准 IV × 该日收盘报告自身 k, 仅读层, 磁盘 JSON 不动) ② 非交易日禁写(休市日不写 close_state.json/eod_state.json/区间快照, 不落盘 daily_close_report)。
      ▸ v2.11.123: 只读层日历标定。 -->
-<div class="version" style="position:fixed;bottom:2px;right:8px;color:#555;font-size:9px;z-index:1;">v2.11.131</div>
+<div class="version" style="position:fixed;bottom:2px;right:8px;color:#555;font-size:9px;z-index:1;">v2.11.132</div>
 </body>
 </html>

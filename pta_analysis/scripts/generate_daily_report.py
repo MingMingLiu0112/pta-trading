@@ -29,6 +29,8 @@ WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_PATH = os.path.join(WORKSPACE, 'data', 'fundamental', 'daily_report.json')
 INTRADAY_REPORT_DIR = os.path.join(WORKSPACE, 'data', 'reports', 'intraday')
 CLOSE_REPORT_DIR = os.path.join(WORKSPACE, 'data', 'reports')
+# v2.11.132: iv_smile 页面「前次基准」权威文件 —— 研报"较前日对比"必须与此对齐(用户口径)。
+PREV_BASELINE_PATH = os.path.join(WORKSPACE, 'data', 'iv_snapshots', 'prev_baseline.json')
 MANUAL_MACRO_INPUT_PATH = os.path.join(WORKSPACE, 'data', 'fundamental', 'manual_macro_input.json')
 # A方案(2026-09-23 用户拍板): 人工文本优先 + 08:30 自动抓取兜底。
 # auto_macro_input.json 由 generate_daily_report.refresh_auto_macro_input() 每日 08:30 自动写入,
@@ -2315,7 +2317,8 @@ def build_pain_structure_analysis(report: Dict) -> Dict:
     _prev_oi = {}
     _prev_report = None
     try:
-        _prev = load_previous_trading_day_close_report()
+        # v2.11.132: 基准对齐页面「前次基准」(prev_baseline.json)，不再用日历日回退。
+        _prev = load_page_baseline_close_report()
         _prev_report = _prev
         for x in ((_prev or {}).get('gex') or {}).get('oi_dist') or []:
             if x.get('strike') is not None:
@@ -2450,12 +2453,13 @@ def build_pain_structure_analysis(report: Dict) -> Dict:
         print(f"[pain_structure] 每档归因表计算失败: {_e}")
     out['oi_attribution'] = _oi_attr
 
-    # ---------- C1+(v2.11.127d): 斜率变化『归因 + 价格含义』(纯新增) ----------
-    # 口径(自定, 相对较优): now-MP 锚定 ±5 窗, 两日同档 pain 逐档对比, 与生产
-    #   compute_pain_slope 同源 → 隔离"同一批档位的 pain 变化", 才是斜率变化的真因。
-    #   归因 = 端点 pain 差(数学精确, 因 2 点线性斜率 Δslope=(ΔP_last−ΔP_first)/span)
-    #          + 窗内 OI 净变动 top3(业务定名"哪几档在加/减仓")
-    #   含义 = 结构术语(加速器增强/减弱), 不写死"偏空/偏多"(避免与既有 direction 口径冲突)
+    # ---------- C1+(v2.11.127d, 归因式 v2.11.132): 斜率变化『归因 + 价格含义』 ----------
+    # 口径: now-MP 锚定 ±5 窗两点弦斜率 Δslope = (Δpain(l)−Δpain(f))/span, 与生产
+    #   compute_pain_slope 同源 → 隔离\"同一批档位的 pain 变化\", 才是斜率变化的真因。
+    #   归因 = 全档内在价值加权 Δslope = Σ_K w_K·ΔOI_K (v2.11.132 精确式, 见 _side_attr 注释;
+    #          数学恒等, 与 slope_change 展示的 Δslope 严格一致)
+    #          + top movers(按 |w_K·ΔOI_K| 排序, 业务定名\"哪几档在加/减仓\")
+    #   含义 = 结构术语(加速器增强/减弱), 不写死\"偏空/偏多\"(避免与既有 direction 口径冲突)
     _impact: Dict = {'basis': '', 'structure': '', 'down': {}, 'up': {},
                      'implication': '', 'text': ''}
     try:
@@ -2469,56 +2473,104 @@ def build_pain_structure_analysis(report: Dict) -> Dict:
                         if p.get('strike') is not None and p.get('pain') is not None}
             _sstrikes = sorted(_now_pm.keys())
             _rowmap = {r['strike']: r for r in (_oi_attr.get('rows') or [])}
+            _rows_ok = list(_oi_attr.get('rows') or [])   # 仅两日同档匹配行 (ΔOI 有定义)
+            _mpf = float(mp) if mp is not None else None
+
+            def _infer_pain_factor(pcs, oidist):
+                """v2.11.132: 推断 pain = F · Σ_K[Call·max(S−K,0) + Put·max(K−S,0)] 的系数 F。
+
+                取各档 (pain / 内在价值加权和) 比值的**中位数**(鲁棒, 免个别档脏值干扰)。
+                用于全档权重 w_K = F·(…) 的绝对刻度; 净变动另有端点精确值兜底。
+                """
+                _ratios = []
+                _orows = list(oidist or [])
+                for _p in (pcs or []):
+                    try:
+                        _S = float(_p['strike']); _P = float(_p['pain'])
+                    except Exception:
+                        continue
+                    _den = 0.0
+                    for _r in _orows:
+                        try:
+                            _K = float(_r['strike'])
+                        except Exception:
+                            continue
+                        _c = float(_r.get('call_oi') or 0); _pu = float(_r.get('put_oi') or 0)
+                        _den += _c * max(_S - _K, 0.0) + _pu * max(_K - _S, 0.0)
+                    if _den:
+                        _ratios.append(_P / _den)
+                if not _ratios:
+                    return 1.0
+                _ratios.sort()
+                return round(_ratios[len(_ratios) // 2], 6)
+
+            _F = _infer_pain_factor(pain_curve, oi_dist)
             if mp is not None and len(_sstrikes) >= 2:
                 _mpx = min(range(len(_sstrikes)), key=lambda i: abs(_sstrikes[i] - float(mp)))
 
                 def _side_attr(side: int):
-                    # v2.11.130: 跨界双边 OI 归因（旧版仅取同侧单边, 漏掉跨界半边）。
-                    # 口径: dPain/dS = Σ_{K<S}Call − Σ_{K>S}Put
-                    #   上方斜率 ∝  dPain/dS = 下方Call − 上方Put
-                    #   下方斜率 ∝ −dPain/dS = 上方Put − 下方Call
-                    # 两侧斜率同源, 均读『下方Call − 上方Put』净变动, 仅差符号 →
-                    #   movers 必须跨界双边: 下方窗取 Call + 上方窗取 Put。
+                    # v2.11.132: 全档内在价值权重 Δslope **精确归因**
+                    #   (替代 v2.11.130 的 ±1 × 10 档启发式 —— 旧法双重失真:
+                    #    ① 截断(窗内 5+5 档, 邻 MP 的 6800/6900 被排除) ② 权重恒 ±1)。
+                    # 数学恒等: 两点弦斜率
+                    #   Δslope = (Δpain(_l) − Δpain(_f)) / span = Σ_K w_K·ΔOI_K
+                    #   pain = F·Σ_K [Call·max(S−K,0) + Put·max(K−S,0)]
+                    # 全档权重(窗 [f,l], 与窗内/窗外其余档无关; 上下两侧同式):
+                    #   Call: K<=f → +F ; f<K<l → +F·(l−K)/span ; K>=l → 0
+                    #   Put : K<=f →  0 ; f<K<l → −F·(K−f)/span ; K>=l → −F
+                    #   (Call 加仓于低档 / Put 加仓于高档 → 压低下方斜率、推升上方斜率)
                     _dn_seg = _sstrikes[max(0, _mpx - _SLW):_mpx]        # MP 下方窗
                     _up_seg = _sstrikes[_mpx + 1:_mpx + 1 + _SLW]        # MP 上方窗
                     seg = _dn_seg if side < 0 else _up_seg               # pain 端点采样窗
                     if len(seg) < 2:
                         return None
+                    _f, _l = seg[0], seg[-1]
+                    _sp = (_l - _f) or 1.0
                     _pd = []
                     for _s in seg:
                         if _s in _now_pm and _s in _prev_pm:
                             _pd.append({'strike': _s, 'd_pain': round(_now_pm[_s] - _prev_pm[_s], 0)})
-                    # 跨界双边 movers: 下方 Call(<=MP) + 上方 Put(>MP)
+                    # 全档 w_K 加权 movers (非零权重且 ΔOI≠0 的匹配档)
                     _mv = []
-                    _sgn_call = 1 if side > 0 else -1   # Call 下方加仓 → 推升上方斜率 / 压低下方斜率
-                    for _s in _dn_seg:
-                        _r = _rowmap.get(_s) or {}
-                        _dk = _r.get('call_delta')
-                        if _dk is not None:
-                            _dk = int(_dk)
-                            _mv.append({'strike': _s, 'side_key': 'call', 'zone': '下方',
-                                        'd_oi': _dk, 'contrib': _sgn_call * _dk})
-                    _sgn_put = 1 if side < 0 else -1    # Put 上方加仓 → 推升下方斜率 / 压低上方斜率
-                    for _s in _up_seg:
-                        _r = _rowmap.get(_s) or {}
-                        _dk = _r.get('put_delta')
-                        if _dk is not None:
-                            _dk = int(_dk)
-                            _mv.append({'strike': _s, 'side_key': 'put', 'zone': '上方',
-                                        'd_oi': _dk, 'contrib': _sgn_put * _dk})
+                    for _r in _rows_ok:
+                        _K = _r['strike']
+                        if _K <= _f:
+                            _wc, _wp = _F, 0.0
+                        elif _K < _l:
+                            _wc, _wp = _F * (_l - _K) / _sp, -_F * (_K - _f) / _sp
+                        else:
+                            _wc, _wp = 0.0, -_F
+                        if _mpf is not None and _K < _mpf:
+                            _zone = '下方'
+                        elif _mpf is not None and _K > _mpf:
+                            _zone = '上方'
+                        else:
+                            _zone = 'MP'
+                        for _skey, _w, _dk in (('call', _wc, _r.get('call_delta')),
+                                               ('put', _wp, _r.get('put_delta'))):
+                            if _dk and _w:
+                                _dk = int(_dk)
+                                _mv.append({'strike': _K, 'side_key': _skey, 'zone': _zone,
+                                            'd_oi': _dk, 'weight': round(_w, 6),
+                                            'contrib': round(_w * _dk, 1)})
                     _mv.sort(key=lambda x: abs(x['contrib']), reverse=True)
-                    _net = sum(m['contrib'] for m in _mv)
-                    _f, _l = seg[0], seg[-1]
                     _df = round(_now_pm[_f] - _prev_pm[_f], 0) if (_f in _now_pm and _f in _prev_pm) else None
                     _dl = round(_now_pm[_l] - _prev_pm[_l], 0) if (_l in _now_pm and _l in _prev_pm) else None
-                    return {'side': ('down' if side < 0 else 'up'), 'oi_side': 'cross',
+                    # 净变动 = 端点 pain 差精确值(数学恒等, 与 slope_change 展示的 Δslope 严格一致)
+                    if _df is not None and _dl is not None:
+                        _net = round((_dl - _df) / _sp, 1)
+                    else:
+                        _net = round(sum(m['contrib'] for m in _mv), 1)
+                    return {'side': ('down' if side < 0 else 'up'), 'oi_side': 'all',
                             'window': [int(round(x)) for x in seg],
                             'down_window': [int(round(x)) for x in _dn_seg],
                             'up_window': [int(round(x)) for x in _up_seg],
                             'endpoint_first': {'strike': _f, 'd_pain': _df},
                             'endpoint_last': {'strike': _l, 'd_pain': _dl},
                             'net_contrib': _net,
-                            'pain_deltas': _pd, 'top_movers': _mv[:3]}
+                            'contrib_sum': round(sum(m['contrib'] for m in _mv), 1),
+                            'pain_factor': _F,
+                            'pain_deltas': _pd, 'top_movers': _mv[:5]}
                 _da = _side_attr(-1)
                 _ua = _side_attr(+1)
 
@@ -2539,10 +2591,11 @@ def build_pain_structure_analysis(report: Dict) -> Dict:
                     if not sa:
                         return ''
                     _mv = sa.get('top_movers') or []
-                    # v2.11.130: 跨界双边 movers → 标注 zone(下方/上方) + 侧(call/put)
+                    # v2.11.132: 全档 w_K 加权 movers → zone(下方/MP/上方) + 侧 + ΔOI + 加权贡献
                     _mvtxt = ('主因 ' + ' ＋ '.join(
-                        f"{m.get('zone', '')}{m['side_key'].capitalize()} {int(m['strike'])}{m['d_oi']:+d}"
-                        for m in _mv)) if _mv else ''
+                        f"{m.get('zone', '')}{m['side_key'].capitalize()} {int(m['strike'])}"
+                        f"(ΔOI{m['d_oi']:+d}, 贡献{m['contrib']:+.0f})"
+                        for m in _mv[:3])) if _mv else ''
                     if trend == '变陡':
                         _sem = ('下方 Put 墙增厚 / 下方 Call 减仓 → 跌破 MP 后卖盘自强化增强（下跌加速器↑）' if cn == '下方'
                                 else '上方 Call 墙增厚 / 上方 Put 减仓 → 突破 MP 后买盘自强化增强（上涨加速器↑）')
@@ -2554,7 +2607,7 @@ def build_pain_structure_analysis(report: Dict) -> Dict:
                     _netxt = ''
                     _nv = sa.get('net_contrib')
                     if _nv and _mv:
-                        _netxt = f"；净{_nv:+d} 带动{cn}斜率{trend or '持平'}"
+                        _netxt = f"；净 Σw·ΔOI {_nv:+.0f} 带动{cn}斜率{trend or '持平'}"
                     return f"{cn} 斜率{trend or '持平'}: {_sem}" + (f"；{_mvtxt}" if _mvtxt else '') + _netxt
 
                 if _da:
@@ -2577,8 +2630,9 @@ def build_pain_structure_analysis(report: Dict) -> Dict:
                     _imp = ''
                 _impact['implication'] = _imp
                 _impact['text'] = '；'.join([x for x in [_impact['structure'], _imp] if x])
-                _impact['basis'] = (f"now-MP({mp}) 锚定 ±{_SLW} 窗两日同档 pain 对比 + 跨界双边 OI 净变动 "
-                                    f"(下方Call − 上方Put, 与 compute_pain_slope 同源)；结构术语非方向预测")
+                _impact['basis'] = (f"now-MP({mp}) 锚定 ±{_SLW} 窗两点弦 Δslope = (Δpain(l)−Δpain(f))/span "
+                                    f"= Σ_K w_K·ΔOI_K 全档内在价值加权(pain = F·Σ[Call·max(S−K,0)+Put·max(K−S,0)], F={_F})；"
+                                    f"结构术语非方向预测")
     except Exception as _e:
         print(f"[pain_structure] 斜率变化研判计算失败: {_e}")
     _slope_change['impact'] = _impact
@@ -5254,6 +5308,41 @@ def load_previous_trading_day_close_report(date_text: Optional[str] = None) -> O
             except Exception:
                 return None
     return None
+
+
+def load_page_baseline_close_report() -> Optional[Dict]:
+    """v2.11.132: 读取与 iv_smile 页面『前次基准』对齐的收盘研报。
+
+    用户口径(2026-10-13): 研报里「较前日对比」的基准**必须与页面『前次基准』一致**。
+
+    页面前次基准 = data/iv_snapshots/prev_baseline.json (iv_smile_service 在夜盘 21:00
+    后已切到**当日 15:00** 收盘)。而 load_previous_trading_day_close_report() 是按
+    **日历日**`datetime.now()` 回溯，夜盘场景会多退一整个交易日 → 与页面对不上(10/12 夜盘
+    研报误用 10/09 收盘作基准即此因)。
+
+    故此处直接按 prev_baseline.timestamp 的**交易日**读取 daily_close_report_{该日}.json。
+    读不到(文件缺失/解析失败)时回退日历日口径，保持兼容。
+    """
+    try:
+        target_date = None
+        if os.path.exists(PREV_BASELINE_PATH):
+            with open(PREV_BASELINE_PATH, 'r', encoding='utf-8') as f:
+                pb = json.load(f) or {}
+            ts = str(pb.get('timestamp') or '')
+            digits = ''.join(ch for ch in ts if ch.isdigit())
+            if len(digits) >= 8:
+                target_date = digits[:8]
+        if target_date:
+            path = os.path.join(CLOSE_REPORT_DIR, f"daily_close_report_{target_date}.json")
+            if os.path.exists(path):
+                with open(path, 'r', encoding='utf-8') as f:
+                    rep = json.load(f)
+                print(f"[pain_structure] 基准对齐页面前次基准: {target_date} (prev_baseline.json)")
+                return rep
+            print(f"[pain_structure] 页面前次基准日 {target_date} 无收盘简报, 回退日历日口径")
+    except Exception as _e:
+        print(f"[pain_structure] 读页面前次基准失败, 回退日历日口径: {_e}")
+    return load_previous_trading_day_close_report()
 
 
 def load_decision_layer_history(date_text: Optional[str] = None) -> List[Dict]:

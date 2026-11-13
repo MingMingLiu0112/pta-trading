@@ -3699,19 +3699,23 @@ def start_scheduler(interval_minutes=1):
         # 抛异常 → scheduler thread 死 → T 表永远卡死 → 用户感觉"卡死" → 需 systemd 重启
         while _state['running']:
             try:
-                # 每日 14:55 强制合约切换（不依赖 TqSdk 自愈）
+                # 每日 15:00 收盘后强制合约切换（不依赖 TqSdk 自愈）
                 # 设计缺陷：get_active_ta_contract() 只在 tqsdk_loop 重连时被调用，
                 # 而 TqSdk 长连接不重启 → 进程永远锁死在启动时选中的合约。
                 # 5/29 启动后选 TA607，6/11 当日 14:35 后 iv_smile 一直显示旧值，
-                # 直到人工重启才发现问题。这里在 14:55-15:05 区间每分钟检查
-                # （每天首次命中触发），捕获 _pick 在 15:00 后返回下一月合约的窗口，
-                # 主动请求重启 TqSdk 线程，触发重新选合约 + 重新订阅。
-                # v2.11.85x 修复：原 14:55 单点触发因 hour=14<15 导致 _pick 仍返回当日
-                # 到期合约，new_pref != cur_active 为 False，不触发 restart。
-                # 改成 14:55-15:05 区间每天首次命中触发，15:00 后第一次 tick 即切换。
+                # 直到人工重启才发现问题。这里在 15:00 后检查，主动请求重启
+                # TqSdk 线程，触发重新选合约 + 重新订阅。
+                # v2.11.133 修复：v2.11.85x 的「14:55-15:05 区间首次命中」仍无效——
+                #   去重标记 _last_contract_roll_date 在窗口第一次命中(≈14:55, after_1500=False)
+                #   就置位，此刻 _pick 仍返回当日到期合约 → new_pref==cur_active → 打印
+                #   "检查通过"并锁死当天 → 15:00 后不再复查 → 到期日不换月
+                #   （10/13 TA611 到期日实测卡到 15:20 仍未切）。
+                #   本次改为：仅当 after_1500=True 时才允许检查+置去重标记，窗口放宽到
+                #   15:00-15:30 兜住慢循环；非到期日 new_pref==cur_active 仍什么都不做。
                 now_check = datetime.now()
                 minutes_since_midnight = now_check.hour * 60 + now_check.minute
-                if (14 * 60 + 55) <= minutes_since_midnight < (15 * 60 + 5) \
+                _after_1500 = now_check.strftime('%H%M') >= '1500'
+                if _after_1500 and (15 * 60) <= minutes_since_midnight < (15 * 60 + 30) \
                         and _last_contract_roll_date != now_check.date():
                     _last_contract_roll_date = now_check.date()
                     try:

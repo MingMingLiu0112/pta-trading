@@ -546,19 +546,40 @@
   </div>
 </div>
 
-<!-- ===== v2.11.106+: 单合约隐波日内走势弹窗 ===== -->
+<!-- ===== v2.11.106+: 单合约隐波走势弹窗 ===== -->
+<!-- v2.11.134: 顶部加「日内 / 周期日频」页签（周期=当前合约周期内日频，换月即重开） -->
 <div id="intradayIvModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.65); z-index:9999;">
-  <div style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); background:#1a1a2e; border:1px solid #444; border-radius:8px; padding:18px; width:720px; max-width:90vw; box-shadow:0 8px 32px rgba(0,0,0,0.5);">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid #333;">
+  <div style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); background:#1a1a2e; border:1px solid #444; border-radius:8px; padding:18px; width:820px; max-width:94vw; box-shadow:0 8px 32px rgba(0,0,0,0.5);">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid #333;">
       <div>
-        <span id="intradayIvTitle" style="font-size:15px; font-weight:bold; color:#e0e0e0;">隐波日内走势</span>
+        <span id="intradayIvTitle" style="font-size:15px; font-weight:bold; color:#e0e0e0;">隐波走势</span>
         <span id="intradayIvMeta" style="margin-left:10px; font-size:11px; color:#888;"></span>
       </div>
       <button onclick="closeIntradayIvModal()" style="background:#444; color:#fff; border:none; padding:4px 12px; border-radius:4px; cursor:pointer; font-size:12px;">✕ 关闭</button>
     </div>
-    <div id="intradayIvChart" style="width:100%; height:420px;"></div>
-    <div style="margin-top:10px; font-size:11px; color:#888;">
-      数据源: <code>iv_snapshots_&lt;date&gt;.json</code> 持久化快照 · 粒度: <span id="intradayIvInterval">--</span> · 鼠标悬浮看明细
+    <div style="display:flex; gap:6px; margin-bottom:10px;">
+      <button id="ivTabBtnIntraday" onclick="switchIvModalTab('intraday')" style="background:#1565c0; color:#fff; border:none; padding:4px 14px; border-radius:4px; cursor:pointer; font-size:12px;">日内（15分钟）</button>
+      <button id="ivTabBtnCycle" onclick="switchIvModalTab('cycle')" style="background:#333; color:#aaa; border:none; padding:4px 14px; border-radius:4px; cursor:pointer; font-size:12px;">周期日频</button>
+    </div>
+    <div id="ivPaneIntraday">
+      <div id="intradayIvChart" style="width:100%; height:400px;"></div>
+      <div id="intradayIvEmpty" style="display:none; height:400px; align-items:center; justify-content:center; color:#888; font-size:12px;"></div>
+      <div style="margin-top:8px; font-size:11px; color:#888;">
+        数据源: <code>iv_snapshots_&lt;date&gt;.json</code> 持久化快照 · 粒度: <span id="intradayIvInterval">--</span> · 鼠标悬浮看明细
+      </div>
+    </div>
+    <div id="ivPaneCycle" style="display:none;">
+      <div style="display:flex; align-items:center; gap:6px; margin-bottom:6px;">
+        <span style="font-size:11px; color:#888;">范围:</span>
+        <button id="cycleScopeBtnCur" onclick="setCycleScope('cycle')" style="background:#1565c0; color:#fff; border:none; padding:2px 10px; border-radius:3px; cursor:pointer; font-size:11px;">本周期</button>
+        <button id="cycleScopeBtnAll" onclick="setCycleScope('all')" style="background:#333; color:#aaa; border:none; padding:2px 10px; border-radius:3px; cursor:pointer; font-size:11px;">全部周期</button>
+        <span id="cycleScopeHint" style="font-size:10px; color:#666;"></span>
+      </div>
+      <div id="cycleIvChart" style="width:100%; height:400px;"></div>
+      <div id="cycleIvEmpty" style="display:none; height:400px; align-items:center; justify-content:center; color:#888; font-size:12px;"></div>
+      <div style="margin-top:8px; font-size:11px; color:#888;">
+        数据源: <code>daily_close_report_&lt;date&gt;.json</code> 收盘槽 · 周期内日频（换月即重开） · <b>折线断点＝该日该档无数据，不插值</b> · 鼠标悬浮看明细
+      </div>
     </div>
   </div>
 </div>
@@ -3307,12 +3328,281 @@ function _showIntradayEmpty(msg) {
   emptyEl.style.display = 'block';
 }
 
+/* ===== v2.11.134: 「日内 / 周期日频」页签 =====
+   周期日频 = 当前合约周期内（边界由 daily_close_report 的 iv_curve.expiry 决定）
+   每个交易日 15:00 收盘槽的 IV(%) + 持仓(手) 双轴图；换月即进入新周期、曲线重开。
+   缺失日留 null 断点 —— 不插值、不补零（用户铁律）。 */
+let cycleIvChartInst = null;
+let _ivModalCur = null;          // {strike, side} 当前弹窗对象
+let _ivModalIntradayMeta = '';   // 日内页副标题快照，切回「日内」时还原
+let _cycleScope = 'cycle';       // v2.11.135: 周期图范围 cycle=本周期 / all=全部周期拼接
+
+/* v2.11.135: 切换周期图范围（本周期 / 全部周期） */
+function setCycleScope(scope) {
+  _cycleScope = (scope === 'all') ? 'all' : 'cycle';
+  const btnCur = document.getElementById('cycleScopeBtnCur');
+  const btnAll = document.getElementById('cycleScopeBtnAll');
+  if (btnCur) {
+    btnCur.style.background = (_cycleScope === 'cycle') ? '#1565c0' : '#333';
+    btnCur.style.color = (_cycleScope === 'cycle') ? '#fff' : '#aaa';
+  }
+  if (btnAll) {
+    btnAll.style.background = (_cycleScope === 'all') ? '#1565c0' : '#333';
+    btnAll.style.color = (_cycleScope === 'all') ? '#fff' : '#aaa';
+  }
+  const metaEl = document.getElementById('intradayIvMeta');
+  if (metaEl) metaEl.innerHTML = '· 周期数据加载中…';
+  renderCycleChart();
+}
+
+function _disposeCycleChart() {
+  if (cycleIvChartInst) {
+    try { cycleIvChartInst.dispose(); } catch (e) {}
+    cycleIvChartInst = null;
+  }
+}
+
+function _showCycleEmpty(msg) {
+  _disposeCycleChart();
+  const chartEl = document.getElementById('cycleIvChart');
+  const emptyEl = document.getElementById('cycleIvEmpty');
+  if (chartEl) chartEl.style.display = 'none';
+  if (emptyEl) {
+    emptyEl.textContent = msg;
+    emptyEl.style.display = 'flex';
+  }
+}
+
+function switchIvModalTab(tab) {
+  const btnI = document.getElementById('ivTabBtnIntraday');
+  const btnC = document.getElementById('ivTabBtnCycle');
+  const paneI = document.getElementById('ivPaneIntraday');
+  const paneC = document.getElementById('ivPaneCycle');
+  if (!paneI || !paneC) return;
+  const isCycle = (tab === 'cycle');
+
+  paneI.style.display = isCycle ? 'none' : 'block';
+  paneC.style.display = isCycle ? 'block' : 'none';
+  if (btnI) {
+    btnI.style.background = isCycle ? '#333' : '#1565c0';
+    btnI.style.color = isCycle ? '#aaa' : '#fff';
+  }
+  if (btnC) {
+    btnC.style.background = isCycle ? '#1565c0' : '#333';
+    btnC.style.color = isCycle ? '#fff' : '#aaa';
+  }
+
+  const metaEl = document.getElementById('intradayIvMeta');
+  if (isCycle) {
+    if (metaEl) metaEl.innerHTML = '· 周期数据加载中…';
+    renderCycleChart();
+  } else {
+    if (metaEl) metaEl.innerHTML = _ivModalIntradayMeta || '';
+    // 切回来时 pane 刚从 display:none 变 block，宽度要重算
+    if (intradayIvChartInst) {
+      setTimeout(() => { try { intradayIvChartInst.resize(); } catch (e) {} }, 0);
+    }
+  }
+}
+
+async function renderCycleChart() {
+  const cur = _ivModalCur;
+  if (!cur) return;
+  const strike = cur.strike;
+  const side = cur.side;
+  const isCall = (side === 'C');
+  const sideName = isCall ? 'Call' : 'Put';
+  const colorMain = isCall ? '#00d4ff' : '#ff6b9d';
+  const metaEl = document.getElementById('intradayIvMeta');
+
+  const chartEl = document.getElementById('cycleIvChart');
+  const emptyEl = document.getElementById('cycleIvEmpty');
+  if (chartEl) chartEl.style.display = 'block';
+  if (emptyEl) emptyEl.style.display = 'none';
+
+  let data;
+  try {
+    const resp = await fetch(`/api/iv_smile/strike_cycle_daily?strike=${encodeURIComponent(strike)}&side=${side}&scope=${_cycleScope}`);
+    data = await resp.json();
+  } catch (e) {
+    _showCycleEmpty('✗ 请求失败: ' + e.message);
+    if (metaEl) metaEl.innerHTML = '· 请求失败';
+    return;
+  }
+
+  if (!data || !data.success || !Array.isArray(data.dates) || data.dates.length === 0) {
+    _showCycleEmpty('暂无数据 (当前合约周期内该档无收盘记录)');
+    if (metaEl) {
+      metaEl.innerHTML = `· 周期日频 <span style="color:#888;font-size:10px;">(该档在本周期内无日频数据)</span>`;
+    }
+    return;
+  }
+
+  // 副标题: 周期到期日 + 交易日数 + 起止 (有断点则黄色提示)
+  const exp = data.expiry ? String(data.expiry).slice(0, 10) : '—';
+  const gapTag = (data.gaps && data.gaps > 0)
+    ? ` <span style="color:#ffaa33;">⚠ ${data.gaps} 日无该档数据(断点)</span>`
+    : '';
+  const isAll = (data.scope === 'all');
+  const youngTag = (!isAll && data.count && data.count <= 2)
+    ? ` <span style="color:#888;">（本周期刚开始 · 每交易日 15:00 收盘后自动累加）</span>`
+    : '';
+  const hintEl = document.getElementById('cycleScopeHint');
+  if (hintEl) {
+    hintEl.textContent = isAll
+      ? '（各合约周期首尾相接 · 竖虚线＝换月分界）'
+      : '（当前合约周期内 · 换月即重开）';
+  }
+  if (metaEl) {
+    if (isAll) {
+      const nCyc = (data.cycles || []).length;
+      const staleN = (data.stale_expiry_dropped || []).length;
+      const staleTag = staleN
+        ? ` <span style="color:#888;">· 已剔除 ${staleN} 个到期日异常的报告日</span>`
+        : '';
+      metaEl.innerHTML = `· 全部周期 ${nCyc} 个 · 共 ${data.count} 个交易日 · ${data.start} → ${data.end}${gapTag}${staleTag}`;
+    } else {
+      metaEl.innerHTML = `· 周期至 ${exp} · ${data.count} 个交易日 · ${data.start} → ${data.end}${gapTag}${youngTag}`;
+    }
+  }
+
+  const xs = data.dates.map(d => `${String(d).slice(4, 6)}-${String(d).slice(6, 8)}`);
+  const ivs = data.iv || [];
+  const ois = data.oi || [];
+
+  _disposeCycleChart();
+  cycleIvChartInst = echarts.init(chartEl, null, { renderer: 'canvas' });
+  cycleIvChartInst.setOption({
+    backgroundColor: 'transparent',
+    grid: { left: 58, right: 70, top: 34, bottom: 42 },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'cross', label: { backgroundColor: '#444' } },
+      formatter: (params) => {
+        if (!params || !params.length) return '';
+        const i = params[0].dataIndex;
+        const d = String(data.dates[i]);
+        const iv = ivs[i];
+        const oi = ois[i];
+        const ivTxt = (iv == null)
+          ? '<span style="color:#888;">无数据</span>'
+          : `<b style="color:${colorMain};">${Number(iv).toFixed(2)}%</b>`;
+        const oiTxt = (oi == null)
+          ? '<span style="color:#888;">无数据</span>'
+          : `<b style="color:#9ad0ff;">${Number(oi).toLocaleString()} 手</b>`;
+        const cycTxt = (data.point_expiry && data.point_expiry[i])
+          ? `<br/><span style="color:#888;font-size:10px;">周期至 ${String(data.point_expiry[i]).slice(0, 10)}</span>`
+          : '';
+        return `<b>${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}</b><br/>IV: ${ivTxt}<br/>持仓: ${oiTxt}${cycTxt}`;
+      }
+    },
+    legend: {
+      data: [`${strike} ${sideName} IV`, `${strike} ${sideName} 持仓`],
+      textStyle: { color: '#888', fontSize: 11 },
+      top: 0,
+      right: 10,
+    },
+    xAxis: {
+      type: 'category',
+      data: xs,
+      boundaryGap: true,
+      axisLine: { lineStyle: { color: '#666' } },
+      axisLabel: { color: '#aaa', fontSize: 10 },
+    },
+    yAxis: [
+      {
+        type: 'value',
+        name: 'IV (%)',
+        position: 'left',
+        scale: true,
+        nameTextStyle: { color: '#888' },
+        axisLabel: { formatter: '{value}%', color: '#aaa', fontSize: 10 },
+        axisLine: { lineStyle: { color: '#666' } },
+        splitLine: { lineStyle: { color: '#333' } },
+      },
+      {
+        type: 'value',
+        name: '持仓(手)',
+        position: 'right',
+        scale: true,
+        nameTextStyle: { color: '#888', fontSize: 10 },
+        axisLabel: {
+          formatter: (v) => Math.abs(v) >= 10000 ? `${(v / 10000).toFixed(1)}万` : `${v}`,
+          color: '#aaa',
+          fontSize: 10,
+        },
+        axisLine: { lineStyle: { color: '#666' } },
+        splitLine: { show: false },
+      }
+    ],
+    series: [
+      {
+        name: `${strike} ${sideName} IV`,
+        type: 'line',
+        yAxisIndex: 0,
+        data: ivs,
+        connectNulls: false,   // 缺失日 → 断点，不插值
+        smooth: false,
+        symbol: 'circle',
+        symbolSize: 5,
+        lineStyle: { color: colorMain, width: 2 },
+        itemStyle: { color: colorMain },
+        areaStyle: { color: isCall ? 'rgba(0,212,255,0.10)' : 'rgba(255,107,157,0.10)' },
+        // v2.11.135: 全部周期模式下，在每个换月分界处画竖虚线（不参与图例/悬浮）
+        markLine: (isAll && Array.isArray(data.cycles) && data.cycles.length > 1) ? {
+          symbol: 'none',
+          silent: true,
+          lineStyle: { color: '#7c8ea0', type: 'dashed', width: 1 },
+          label: {
+            formatter: '{b}',
+            color: '#8fa6bb',
+            fontSize: 10,
+            position: 'insideEndTop',
+          },
+          data: data.cycles.slice(1).map(c => ({
+            xAxis: c.start_idx,
+            name: `换月 ${String(c.start).slice(4, 6)}-${String(c.start).slice(6, 8)}`,
+          })),
+        } : undefined,
+      },
+      {
+        name: `${strike} ${sideName} 持仓`,
+        type: 'bar',
+        yAxisIndex: 1,
+        data: ois,
+        barMaxWidth: 18,
+        itemStyle: {
+          color: 'rgba(120,180,255,0.55)',
+          borderColor: '#5a9eff',
+          borderWidth: 1,
+        },
+      },
+    ],
+  }, true);
+
+  if (!window.__cycleIvResizeBound) {
+    window.addEventListener('resize', () => {
+      if (cycleIvChartInst && document.getElementById('intradayIvModal').style.display === 'block') {
+        cycleIvChartInst.resize();
+      }
+    });
+    window.__cycleIvResizeBound = true;
+  }
+  cycleIvChartInst.resize();
+}
+
 async function openIntradayIvModal(strike, side) {
   const modal = document.getElementById('intradayIvModal');
   if (!modal) return;
   modal.style.display = 'block';
   document.getElementById('intradayIvTitle').textContent =
-    `${strike} ${side === 'C' ? 'Call' : 'Put'} IV 日内走势`;
+    `${strike} ${side === 'C' ? 'Call' : 'Put'} IV 走势`;
+
+  // v2.11.134: 记下当前档位 + 每次打开都重置到「日内」页签
+  // (上一次可能停在「周期日频」, pane 隐藏时 echarts.init 量不到宽度会画成 0 宽)
+  _ivModalCur = { strike: strike, side: side };
+  _ivModalIntradayMeta = '';
+  switchIvModalTab('intraday');
 
   // v2.11.108+: 休盘 fallback
   // 今天先试 → 当日无 snapshot 时(周末/节假日/夜盘间隔)→ 后端返 points=[] +
@@ -3347,6 +3637,7 @@ async function openIntradayIvModal(strike, side) {
       _showIntradayEmpty('暂无数据 (当日无快照或该 strike 无 IV)');
       document.getElementById('intradayIvMeta').textContent = `· ${data.note || ''}`;
       document.getElementById('intradayIvInterval').textContent = '--';
+      _ivModalIntradayMeta = document.getElementById('intradayIvMeta').innerHTML;
       return;
     }
   }
@@ -3361,6 +3652,7 @@ async function openIntradayIvModal(strike, side) {
     ? ` <span style="color:#888;font-size:10px;">(${data.idle_filtered} 空闲槽已过滤)</span>`
     : '';
   metaEl.innerHTML = `· ${data.date} · ${data.count} 个数据点${idleTag}${fbTag}`;
+  _ivModalIntradayMeta = metaEl.innerHTML;   // v2.11.134: 供「周期日频」切回时还原
   document.getElementById('intradayIvInterval').textContent =
     `${data.interval_minutes} 分钟`;
 
@@ -3474,6 +3766,9 @@ function closeIntradayIvModal() {
   if (modal) modal.style.display = 'none';
   // 关键修复: 关闭时 dispose,避免实例残留指向 stale DOM
   _disposeIntradayChart();
+  _disposeCycleChart();   // v2.11.134: 两个 tab 的图表实例都要释放
+  _ivModalCur = null;
+  _ivModalIntradayMeta = '';
 }
 
 // ESC 关闭弹窗
@@ -3793,6 +4088,9 @@ document.getElementById('dailyMetricModal').addEventListener('click', function (
 
 </script>
 <!-- 变更记录（仅内部留存，不显示在页面）：
+     ▸ v2.11.135: 「周期日频」页签加「本周期 / 全部周期」范围切换 —— 默认本周期；「全部周期」把历史各合约周期首尾相接画成一条长序列（每档 IV% + OI 手，双轴），换月处画竖虚线并标注换月日期，悬浮显示该点所属周期；接口 /api/iv_smile/strike_cycle_daily 增加 scope=all（返回 cycles 分段与 boundary_idx），周期口径不变、缺失仍留 null 断点不插值；同时剔除到期日异常的历史脏报告（报告日与 iv_curve.expiry 相差 <-45 或 >150 天、或 expiry 相对已建立周期倒退，实测 20260807 报告 expiry=2026-07-13），剔除明细由 stale_expiry_dropped 返回并在图上提示。
+     ▸ v2.11.134: T 型表「分档隐波/持仓」弹窗新增「周期日频」页签 —— 原「日内（15分钟）」弹窗顶部加页签切换，新增按「当前合约周期」聚合的日频 IV(%) + OI(手) 双轴折线图（左轴 IV%，右轴 持仓手）。周期边界取 daily_close_report_<date>.json 的 iv_curve.expiry：换月后自动重开、只累计本周期内交易日（不足 30 天自然不满 30 点）。新增后端 /api/iv_smile/strike_cycle_daily（只读 reports/，不改任何既有算法输出与口径）；缺失日留 null 断点不插值。
+     ▸ v2.11.133: 主力合约到期日自动换月修复（iv_smile_service.py start_scheduler 合约巡检去重）—— v2.11.85x 的「14:55-15:05 区间每天首次命中触发」实际无效：去重标记 _last_contract_roll_date 在窗口第一次命中(≈14:55, after_1500=False)即置位，此刻 get_active_ta_contract() 仍返回当日到期合约 → new_pref==cur_active → 打印「检查通过」并锁死当天，15:00 后不再复查 → 到期日不换月(10/13 TA611 到期实测卡到 15:20，TqSdk 期权报价键已失效)。改为仅当 after_1500=True 时才检查并置去重标记，窗口放宽 15:00-15:30 兜住每日首次 15:00 后 tick。不改动任何既有算法输出与口径。
      ▸ v2.11.132: 斜率变化研判·归因口径由「启发式」升级为「精确式」—— src/generate_daily_report.py 的 _side_attr 用「全档内在价值加权 Δslope = Σ_K w_K·ΔOI_K」替代 v2.11.130 的「±1 × 10 档截断窗」启发式(旧法双重失真: ①只取下方 5 档 Call + 上方 5 档 Put, 邻 MP 的 6800/6900/6700 Put 被排除 ②权重恒 ±1)。精确权重: Put K≤f→0 / f<K<l→−F·(K−f)/span / K≥l→−F; Call 镜像为正(F=推断的 pain 系数, 实测 5.0)。净变动取端点精确值 (Δpain(l)−Δpain(f))/span, 与 slope_change 展示的 Δslope 严格一致 → 符号不再与趋势相反。同时把「主因 movers」文案改为含 zone/ΔOI/加权贡献, 净句改为「净 Σw·ΔOI …」。
      ▸ v2.11.131: ① 前次基准跨端一致修复: _get_expected_baseline_date() 末尾增加「上一交易日有夜盘 → 不回退」闸门(_has_pta_night_session), 修掉周日在非交易分支下被多回退一天 (/alert_data 与 /curve 显示 10/08 而 /status 显示 10/09)。② 「曲率 Curvature」指标卡新增日频走势弹窗(与卡片同源 svi_params.curvature, 同口径同单位)。③ 曲率日频弹窗纵轴固定上限 100(yMax): 到期日 T→0 使 curvature=d²w/dk²/(2·√(atm_var·T)) 被 1/T 放大百倍(6/11=4789 / 8/12=835 / 9/11=3691), 线性轴下正常区间(中位 9.2)被压扁; 固定上限后引导线「10 适中」(灰) / 「30 陡峭」(红粉 #ff6b9d) 回归可读位置, 超限尖峰截顶。不改动任何既有算法输出与口径。
      ▸ v2.11.130: 痛点结构研判·斜率归因升级 —— (A) 后端 OI 归因由「同侧半窗」改为「跨界双边」(_side_attr: 下方斜率 ∝ 上方Put−下方Call; 上方斜率 ∝ 下方Call−上方Put, top movers 跨界取样, 附 net_contrib) (B) 前端「斜率变化研判」块由折叠明细提升到先屏可见(与 headline 平级)，抽为 _slopeImpactHtml 复用。不改动 compute_pain_slope 等既有算法输出。
@@ -3803,6 +4101,6 @@ document.getElementById('dailyMetricModal').addEventListener('click', function (
      ▸ 前端版本脚注只保留版本号, changelog 移入本注释。
      ▸ v2.11.125: ① 前次基准侧读层 T 标定(前次基准 IV × 该日收盘报告自身 k, 仅读层, 磁盘 JSON 不动) ② 非交易日禁写(休市日不写 close_state.json/eod_state.json/区间快照, 不落盘 daily_close_report)。
      ▸ v2.11.123: 只读层日历标定。 -->
-<div class="version" style="position:fixed;bottom:2px;right:8px;color:#555;font-size:9px;z-index:1;">v2.11.132</div>
+<div class="version" style="position:fixed;bottom:2px;right:8px;color:#555;font-size:9px;z-index:1;">v2.11.135</div>
 </body>
 </html>

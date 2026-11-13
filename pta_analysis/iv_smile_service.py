@@ -5624,6 +5624,178 @@ def register_routes(app):
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
 
+    @app.route('/api/iv_smile/strike_cycle_daily')
+    def iv_api_strike_cycle_daily():
+        """v2.11.134+: 单档 (strike × side) 的「合约周期内日频」IV + 持仓序列。
+
+        GET /api/iv_smile/strike_cycle_daily?strike=6100&side=C
+        周期边界 = 最新 daily_close_report 的 iv_curve.expiry —— 换月即重开, 不跨周期拼接。
+        数据源 = data/reports/daily_close_report_YYYYMMDD.json 的 iv_curve.curve[]
+                (raw_C / raw_P 小数 → ×100 成 %, call_oi / put_oi 手)
+        缺失 = null (不插值 / 不补零, 与日频弹窗口径一致)。
+        """
+        try:
+            strike_raw = request.args.get('strike')
+            side = (request.args.get('side') or 'C').upper()
+            scope = (request.args.get('scope') or 'cycle').lower()   # v2.11.135: cycle(默认) / all(全部周期)
+            if scope not in ('cycle', 'all'):
+                scope = 'cycle'
+            if not strike_raw:
+                return jsonify({'success': False, 'error': 'missing strike'}), 400
+            if side not in ('C', 'P'):
+                return jsonify({'success': False, 'error': 'side must be C or P'}), 400
+            try:
+                strike_key = str(int(float(strike_raw)))
+            except Exception:
+                strike_key = str(strike_raw).strip()
+
+            if not os.path.isdir(_REPORTS_DIR):
+                return jsonify({'success': True, 'dates': [], 'iv': [], 'oi': [],
+                                'count': 0, 'note': 'no_reports_dir'})
+
+            rows = []  # [{date, expiry, iv, oi}] 按日期升序
+            for fn in sorted(os.listdir(_REPORTS_DIR)):
+                if not (fn.startswith('daily_close_report_') and fn.endswith('.json')):
+                    continue
+                dstr = fn[len('daily_close_report_'):-5]
+                if len(dstr) != 8 or not dstr.isdigit():
+                    continue
+                try:
+                    with open(os.path.join(_REPORTS_DIR, fn), 'r', encoding='utf-8') as f:
+                        rep = json.load(f)
+                except Exception:
+                    continue
+                ic = rep.get('iv_curve') or {}
+                exp = ic.get('expiry')
+                if not exp:
+                    continue
+                exp = str(exp)[:10]
+                iv_val = None
+                oi_val = None
+                for pt in (ic.get('curve') or []):
+                    try:
+                        if str(int(float(pt.get('strike')))) != strike_key:
+                            continue
+                    except Exception:
+                        continue
+                    raw_v = pt.get('raw_C' if side == 'C' else 'raw_P')
+                    if raw_v is not None:
+                        try:
+                            iv_val = round(float(raw_v) * 100.0, 4)
+                        except Exception:
+                            iv_val = None
+                    oi_v = pt.get('call_oi' if side == 'C' else 'put_oi')
+                    if oi_v is not None:
+                        try:
+                            oi_val = int(oi_v)
+                        except Exception:
+                            oi_val = None
+                    break
+                rows.append({'date': dstr, 'expiry': exp, 'iv': iv_val, 'oi': oi_val})
+
+            if not rows:
+                return jsonify({'success': True, 'dates': [], 'iv': [], 'oi': [],
+                                'count': 0, 'note': 'no_reports'})
+
+            # 以最新一份报告的 expiry 为当前周期; 周期起点 = 最后一个不同 expiry 的次日
+            expiry = rows[-1]['expiry']
+
+            if scope == 'all':
+                # v2.11.135: 全部周期 —— 历史各合约周期首尾相接, 换月处给分界标记
+                keep = [r for r in rows if _dm_is_trading_day(r['date'])]
+                dropped_all = [r['date'] for r in rows if not _dm_is_trading_day(r['date'])]
+                if not keep:
+                    return jsonify({'success': True, 'dates': [], 'iv': [], 'oi': [],
+                                    'count': 0, 'note': 'no_trading_rows'})
+                cycles = []
+                stale_dropped = []
+                run_expiry = None
+                keep2 = []
+                for r in keep:
+                    exp = r['expiry']
+                    # v2.11.135a: 剔除脏报告 —— 报告日与 expiry 明显不匹配(过期已久/远未来占位),
+                    # 或 expiry 相对已建立周期倒退(历史脏文件, 实测 20260807 报告 expiry=2026-07-13)
+                    try:
+                        d_dt = datetime.strptime(r['date'], '%Y%m%d')
+                        e_dt = datetime.strptime(exp, '%Y-%m-%d')
+                        delta_days = (e_dt - d_dt).days
+                    except Exception:
+                        stale_dropped.append(r['date'])
+                        continue
+                    if delta_days < -45 or delta_days > 150:
+                        stale_dropped.append(r['date'])
+                        continue
+                    if run_expiry and exp < run_expiry:
+                        stale_dropped.append(r['date'])
+                        continue
+                    run_expiry = exp
+                    keep2.append(r)
+                    if not cycles or cycles[-1]['expiry'] != exp:
+                        cycles.append({'expiry': exp, 'start_idx': len(keep2) - 1,
+                                       'start': r['date'], 'end': r['date'], 'count': 1})
+                    else:
+                        cycles[-1]['end'] = r['date']
+                        cycles[-1]['count'] += 1
+                keep = keep2
+                if not keep:
+                    return jsonify({'success': True, 'dates': [], 'iv': [], 'oi': [],
+                                    'count': 0, 'note': 'no_trading_rows'})
+                a_dates = [r['date'] for r in keep]
+                return jsonify({
+                    'success': True,
+                    'strike': strike_key,
+                    'side': side,
+                    'scope': 'all',
+                    'expiry': expiry,
+                    'dates': a_dates,
+                    'iv': [r['iv'] for r in keep],
+                    'oi': [r['oi'] for r in keep],
+                    'point_expiry': [r['expiry'] for r in keep],
+                    'cycles': cycles,
+                    'boundary_idx': [c['start_idx'] for c in cycles],
+                    'count': len(a_dates),
+                    'gaps': sum(1 for r in keep if r['iv'] is None),
+                    'start': a_dates[0],
+                    'end': a_dates[-1],
+                    'non_trading_dropped': dropped_all,
+                    'stale_expiry_dropped': stale_dropped,
+                    'unit': {'iv': '%', 'oi': '手'},
+                    'note': '全部周期拼接; 竖虚线=换月分界; 缺失留 null 不插值; 剔除非交易日与 expiry 异常的脏报告',
+                })
+
+            start_idx = 0
+            for i, r in enumerate(rows):
+                if r['expiry'] != expiry:
+                    start_idx = i + 1
+            cycle = [r for r in rows[start_idx:] if r['expiry'] == expiry]
+            dropped = [r['date'] for r in cycle if not _dm_is_trading_day(r['date'])]
+            cycle = [r for r in cycle if _dm_is_trading_day(r['date'])]
+
+            dates = [r['date'] for r in cycle]
+            ivs = [r['iv'] for r in cycle]
+            ois = [r['oi'] for r in cycle]
+            gaps = sum(1 for r in cycle if r['iv'] is None)
+
+            return jsonify({
+                'success': True,
+                'strike': strike_key,
+                'side': side,
+                'scope': 'cycle',
+                'expiry': expiry,
+                'dates': dates,
+                'iv': ivs,
+                'oi': ois,
+                'count': len(dates),
+                'gaps': gaps,
+                'start': dates[0] if dates else None,
+                'end': dates[-1] if dates else None,
+                'non_trading_dropped': dropped,
+                'unit': {'iv': '%', 'oi': '手'},
+                'note': '周期边界=iv_curve.expiry; 缺失留 null 不插值',
+            })
+        except Exception as e:
+            return jsonify({'success': False, 'error': str(e)}), 500
+
     @app.route('/api/iv_smile/intraday_iv')
     def iv_api_intraday_iv():
         """
